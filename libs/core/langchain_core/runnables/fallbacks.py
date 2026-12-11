@@ -1,5 +1,7 @@
 """`Runnable` that can fallback to other `Runnable` objects if it fails."""
 
+from __future__ import annotations
+
 import asyncio
 import inspect
 import typing
@@ -27,10 +29,13 @@ from langchain_core.runnables.utils import (
     Output,
     get_unique_config_specs,
 )
-from langchain_core.utils.pydantic import TypeBaseModel
 
 if TYPE_CHECKING:
-    from langchain_core.callbacks.manager import AsyncCallbackManagerForChainRun
+    from langchain_core.callbacks.manager import (
+        AsyncCallbackManagerForChainRun,
+        CallbackManagerForChainRun,
+    )
+    from langchain_core.utils.pydantic import TypeBaseModel
 
 
 class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
@@ -160,6 +165,175 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
         yield self.runnable
         yield from self.fallbacks
 
+    def _resumable_sequence(
+        self,
+    ) -> tuple[Any, list[Any]] | None:
+        """Return the primary and matching fallback sequences, if resumable.
+
+        A sequence can be resumed at the step that failed when every fallback is
+        itself a sequence with the same number of steps. This lets a primary and
+        backup chain with identical structure share already-completed work
+        instead of replaying the whole chain.
+        """
+        # Imported locally to avoid a circular import at module load time.
+        from langchain_core.runnables.base import RunnableSequence  # noqa: PLC0415
+
+        if not isinstance(self.runnable, RunnableSequence) or not self.fallbacks:
+            return None
+        primary_steps = len(self.runnable.steps)
+        if not all(
+            isinstance(fallback, RunnableSequence)
+            and len(fallback.steps) == primary_steps
+            for fallback in self.fallbacks
+        ):
+            return None
+        return self.runnable, list(self.fallbacks)
+
+    @staticmethod
+    def _with_exception_key(input_: Input, key: str, error: BaseException) -> Any:
+        """Return a copy of a dict input with the handled error injected."""
+        return cast("Input", {**cast("dict[str, Any]", input_), key: error})
+
+    @staticmethod
+    def _invoke_sequence_step(
+        step: Runnable[Any, Any],
+        value: Any,
+        config: RunnableConfig,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        with set_config_context(config) as context:
+            return context.run(step.invoke, value, config, **kwargs)
+
+    @staticmethod
+    async def _ainvoke_sequence_step(
+        step: Runnable[Any, Any],
+        value: Any,
+        config: RunnableConfig,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        with set_config_context(config) as context:
+            coro = context.run(step.ainvoke, value, config, **kwargs)
+            return await asyncio.create_task(coro, context=context)
+
+    def _invoke_resumable_sequence(
+        self,
+        input: Input,
+        config: RunnableConfig,
+        run_manager: CallbackManagerForChainRun,
+        kwargs: dict[str, Any],
+    ) -> Output:
+        """Invoke a sequence, falling back only at the step that failed."""
+        primary, fallbacks = self._resumable_sequence()  # type: ignore[misc]
+        sequence_config = patch_config(config, callbacks=run_manager.get_child())
+        callback_manager = get_callback_manager_for_config(sequence_config)
+        sequence_run_manager = callback_manager.on_chain_start(
+            None,
+            input,
+            name=sequence_config.get("run_name") or primary.get_name(),
+            run_id=sequence_config.pop("run_id", None),
+        )
+        value: Any = input
+        try:
+            for index, step in enumerate(primary.steps):
+                step_config = patch_config(
+                    sequence_config,
+                    callbacks=sequence_run_manager.get_child(f"seq:step:{index + 1}"),
+                )
+                step_kwargs = kwargs if index == 0 else {}
+                try:
+                    value = self._invoke_sequence_step(
+                        step, value, step_config, step_kwargs
+                    )
+                except self.exceptions_to_handle as error:
+                    fallback_succeeded = False
+                    for fallback in fallbacks:
+                        fallback_step = fallback.steps[index]
+                        fallback_value = value
+                        if self.exception_key and isinstance(value, dict):
+                            fallback_value = {**value, self.exception_key: error}
+                        try:
+                            value = self._invoke_sequence_step(
+                                fallback_step, fallback_value, step_config, step_kwargs
+                            )
+                        except self.exceptions_to_handle:
+                            continue
+                        fallback_succeeded = True
+                        break
+                    if not fallback_succeeded:
+                        # A backup that also fails should hand control back to the
+                        # primary once before the whole run is failed.
+                        try:
+                            value = self._invoke_sequence_step(
+                                step, value, step_config, step_kwargs
+                            )
+                        except self.exceptions_to_handle as retry_error:
+                            raise error from retry_error
+        except BaseException as error:
+            sequence_run_manager.on_chain_error(error)
+            raise
+        sequence_run_manager.on_chain_end(value)
+        return cast("Output", value)
+
+    async def _ainvoke_resumable_sequence(
+        self,
+        input: Input,
+        config: RunnableConfig,
+        run_manager: AsyncCallbackManagerForChainRun,
+        kwargs: dict[str, Any],
+    ) -> Output:
+        """Async version of `_invoke_resumable_sequence`."""
+        primary, fallbacks = self._resumable_sequence()  # type: ignore[misc]
+        sequence_config = patch_config(config, callbacks=run_manager.get_child())
+        callback_manager = get_async_callback_manager_for_config(sequence_config)
+        sequence_run_manager = await callback_manager.on_chain_start(
+            None,
+            input,
+            name=sequence_config.get("run_name") or primary.get_name(),
+            run_id=sequence_config.pop("run_id", None),
+        )
+        value: Any = input
+        try:
+            for index, step in enumerate(primary.steps):
+                step_config = patch_config(
+                    sequence_config,
+                    callbacks=sequence_run_manager.get_child(f"seq:step:{index + 1}"),
+                )
+                step_kwargs = kwargs if index == 0 else {}
+                try:
+                    value = await self._ainvoke_sequence_step(
+                        step, value, step_config, step_kwargs
+                    )
+                except self.exceptions_to_handle as error:
+                    fallback_succeeded = False
+                    for fallback in fallbacks:
+                        fallback_step = fallback.steps[index]
+                        fallback_value = value
+                        if self.exception_key and isinstance(value, dict):
+                            fallback_value = {**value, self.exception_key: error}
+                        try:
+                            value = await self._ainvoke_sequence_step(
+                                fallback_step,
+                                fallback_value,
+                                step_config,
+                                step_kwargs,
+                            )
+                        except self.exceptions_to_handle:
+                            continue
+                        fallback_succeeded = True
+                        break
+                    if not fallback_succeeded:
+                        try:
+                            value = await self._ainvoke_sequence_step(
+                                step, value, step_config, step_kwargs
+                            )
+                        except self.exceptions_to_handle as retry_error:
+                            raise error from retry_error
+        except BaseException as error:
+            await sequence_run_manager.on_chain_error(error)
+            raise
+        await sequence_run_manager.on_chain_end(value)
+        return cast("Output", value)
+
     @override
     def invoke(
         self, input: Input, config: RunnableConfig | None = None, **kwargs: Any
@@ -180,18 +354,30 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
             name=config.get("run_name") or self.get_name(),
             run_id=config.pop("run_id", None),
         )
+        if self._resumable_sequence() is not None:
+            try:
+                output = self._invoke_resumable_sequence(
+                    input, config, run_manager, kwargs
+                )
+            except BaseException as error:
+                run_manager.on_chain_error(error)
+                raise
+            run_manager.on_chain_end(output)
+            return output
         first_error = None
         last_error = None
         for runnable in self.runnables:
             try:
                 if self.exception_key and last_error is not None:
-                    input[self.exception_key] = last_error  # type: ignore[index]
+                    input = self._with_exception_key(
+                        input, self.exception_key, last_error
+                    )
                 child_config = patch_config(config, callbacks=run_manager.get_child())
                 with set_config_context(child_config) as context:
                     output = context.run(
                         runnable.invoke,
                         input,
-                        config,
+                        child_config,
                         **kwargs,
                     )
             except self.exceptions_to_handle as e:
@@ -207,6 +393,25 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
         if first_error is None:
             msg = "No error stored at end of fallbacks."
             raise ValueError(msg)
+        if self.fallbacks and self.exception_key is None and last_error is not None:
+            # A backup failure should fall back to the primary once more.
+            try:
+                child_config = patch_config(config, callbacks=run_manager.get_child())
+                with set_config_context(child_config) as context:
+                    output = context.run(
+                        self.runnable.invoke,
+                        input,
+                        child_config,
+                        **kwargs,
+                    )
+            except self.exceptions_to_handle:
+                pass
+            except BaseException as e:
+                run_manager.on_chain_error(e)
+                raise
+            else:
+                run_manager.on_chain_end(output)
+                return output
         run_manager.on_chain_error(first_error)
         raise first_error
 
@@ -234,15 +439,27 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
             run_id=config.pop("run_id", None),
         )
 
+        if self._resumable_sequence() is not None:
+            try:
+                output = await self._ainvoke_resumable_sequence(
+                    input, config, run_manager, kwargs
+                )
+            except BaseException as error:
+                await run_manager.on_chain_error(error)
+                raise
+            await run_manager.on_chain_end(output)
+            return output
         first_error = None
         last_error = None
         for runnable in self.runnables:
             try:
                 if self.exception_key and last_error is not None:
-                    input[self.exception_key] = last_error  # type: ignore[index]
+                    input = self._with_exception_key(
+                        input, self.exception_key, last_error
+                    )
                 child_config = patch_config(config, callbacks=run_manager.get_child())
                 with set_config_context(child_config) as context:
-                    coro = context.run(runnable.ainvoke, input, config, **kwargs)
+                    coro = context.run(runnable.ainvoke, input, child_config, **kwargs)
                     output = await asyncio.create_task(coro, context=context)
             except self.exceptions_to_handle as e:
                 if first_error is None:
@@ -257,6 +474,25 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
         if first_error is None:
             msg = "No error stored at end of fallbacks."
             raise ValueError(msg)
+        if self.fallbacks and self.exception_key is None and last_error is not None:
+            try:
+                child_config = patch_config(config, callbacks=run_manager.get_child())
+                with set_config_context(child_config) as context:
+                    coro = context.run(
+                        self.runnable.ainvoke,
+                        input,
+                        child_config,
+                        **kwargs,
+                    )
+                    output = await asyncio.create_task(coro, context=context)
+            except self.exceptions_to_handle:
+                pass
+            except BaseException as e:
+                await run_manager.on_chain_error(e)
+                raise
+            else:
+                await run_manager.on_chain_end(output)
+                return output
         await run_manager.on_chain_error(first_error)
         raise first_error
 
@@ -280,6 +516,15 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
 
         if not inputs:
             return []
+
+        if self._resumable_sequence() is not None:
+            return Runnable.batch(
+                self,
+                inputs,
+                config,
+                return_exceptions=return_exceptions,
+                **kwargs,
+            )
 
         # setup callbacks
         configs = get_config_list(config, len(inputs))
@@ -336,7 +581,10 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                     run_again.pop(i)
                 elif isinstance(output, self.exceptions_to_handle):
                     if self.exception_key:
-                        input_[self.exception_key] = output  # type: ignore[index]
+                        retry_input = self._with_exception_key(
+                            input_, self.exception_key, output
+                        )
+                        run_again[i] = retry_input
                     handled_exceptions[i] = output
                 else:
                     run_managers[i].on_chain_end(output)
@@ -347,6 +595,37 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                 raise first_to_raise
             if not run_again:
                 break
+
+        if (
+            self.fallbacks
+            and self.exception_key is None
+            and (
+                retry_indices := sorted(i for i in handled_exceptions if i in run_again)
+            )
+        ):
+            retry_outputs = self.runnable.batch(
+                [run_again[i] for i in retry_indices],
+                [
+                    patch_config(configs[i], callbacks=run_managers[i].get_child())
+                    for i in retry_indices
+                ],
+                return_exceptions=True,
+                **kwargs,
+            )
+            for i, output in zip(retry_indices, retry_outputs, strict=False):
+                if isinstance(output, self.exceptions_to_handle):
+                    continue
+                if isinstance(output, BaseException):
+                    if not return_exceptions:
+                        first_to_raise = first_to_raise or output
+                    else:
+                        handled_exceptions[i] = output
+                    continue
+                run_managers[i].on_chain_end(output)
+                to_return[i] = output
+                handled_exceptions.pop(i, None)
+            if first_to_raise:
+                raise first_to_raise
 
         sorted_handled_exceptions = sorted(handled_exceptions.items())
         for i, error in sorted_handled_exceptions:
@@ -376,6 +655,15 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
 
         if not inputs:
             return []
+
+        if self._resumable_sequence() is not None:
+            return await Runnable.abatch(
+                self,
+                inputs,
+                config,
+                return_exceptions=return_exceptions,
+                **kwargs,
+            )
 
         # setup callbacks
         configs = get_config_list(config, len(inputs))
@@ -435,7 +723,10 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                     run_again.pop(i)
                 elif isinstance(output, self.exceptions_to_handle):
                     if self.exception_key:
-                        input_[self.exception_key] = output  # type: ignore[index]
+                        retry_input = self._with_exception_key(
+                            input_, self.exception_key, output
+                        )
+                        run_again[i] = retry_input
                     handled_exceptions[i] = output
                 else:
                     to_return[i] = output
@@ -447,6 +738,37 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                 raise first_to_raise
             if not run_again:
                 break
+
+        if (
+            self.fallbacks
+            and self.exception_key is None
+            and (
+                retry_indices := sorted(i for i in handled_exceptions if i in run_again)
+            )
+        ):
+            retry_outputs = await self.runnable.abatch(
+                [run_again[i] for i in retry_indices],
+                [
+                    patch_config(configs[i], callbacks=run_managers[i].get_child())
+                    for i in retry_indices
+                ],
+                return_exceptions=True,
+                **kwargs,
+            )
+            for i, output in zip(retry_indices, retry_outputs, strict=False):
+                if isinstance(output, self.exceptions_to_handle):
+                    continue
+                if isinstance(output, BaseException):
+                    if not return_exceptions:
+                        first_to_raise = first_to_raise or output
+                    else:
+                        handled_exceptions[i] = output
+                    continue
+                await run_managers[i].on_chain_end(output)
+                to_return[i] = output
+                handled_exceptions.pop(i, None)
+            if first_to_raise:
+                raise first_to_raise
 
         sorted_handled_exceptions = sorted(handled_exceptions.items())
         await asyncio.gather(
@@ -473,6 +795,11 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                 f"However found a type of {type(input)} for input"
             )
             raise ValueError(msg)
+        if self._resumable_sequence() is not None:
+            # The stepwise path already chose the successful step and preserved
+            # completed work; expose its final value as one stream chunk.
+            yield self.invoke(input, config, **kwargs)
+            return
         # setup callbacks
         config = ensure_config(config)
         callback_manager = get_callback_manager_for_config(config)
@@ -488,7 +815,9 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
         for runnable in self.runnables:
             try:
                 if self.exception_key and last_error is not None:
-                    input[self.exception_key] = last_error  # type: ignore[index]
+                    input = self._with_exception_key(
+                        input, self.exception_key, last_error
+                    )
                 child_config = patch_config(config, callbacks=run_manager.get_child())
                 with set_config_context(child_config) as context:
                     stream = context.run(
@@ -537,6 +866,9 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
                 f"However found a type of {type(input)} for input"
             )
             raise ValueError(msg)
+        if self._resumable_sequence() is not None:
+            yield await self.ainvoke(input, config, **kwargs)
+            return
         # setup callbacks
         config = ensure_config(config)
         callback_manager = get_async_callback_manager_for_config(config)
@@ -552,7 +884,9 @@ class RunnableWithFallbacks(RunnableSerializable[Input, Output]):
         for runnable in self.runnables:
             try:
                 if self.exception_key and last_error is not None:
-                    input[self.exception_key] = last_error  # type: ignore[index]
+                    input = self._with_exception_key(
+                        input, self.exception_key, last_error
+                    )
                 child_config = patch_config(config, callbacks=run_manager.get_child())
                 with set_config_context(child_config) as context:
                     stream = runnable.astream(

@@ -1,5 +1,6 @@
 """`Runnable` that retries a `Runnable` if it fails."""
 
+import asyncio
 from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
@@ -20,8 +21,18 @@ from tenacity import (
 )
 from typing_extensions import TypedDict, override
 
-from langchain_core.runnables.base import RunnableBindingBase
-from langchain_core.runnables.config import RunnableConfig, patch_config
+from langchain_core.runnables.base import (
+    Runnable,
+    RunnableBindingBase,
+    RunnableSequence,
+)
+from langchain_core.runnables.config import (
+    RunnableConfig,
+    get_async_callback_manager_for_config,
+    get_callback_manager_for_config,
+    patch_config,
+    set_config_context,
+)
 from langchain_core.runnables.utils import Input, Output
 
 if TYPE_CHECKING:
@@ -183,6 +194,57 @@ class RunnableRetry(RunnableBindingBase[Input, Output]):  # type: ignore[no-rede
             for c, rm in zip(config, run_manager, strict=False)
         ]
 
+    def _invoke_sequence(
+        self,
+        input_: Input,
+        run_manager: "CallbackManagerForChainRun",
+        config: RunnableConfig,
+        **kwargs: Any,
+    ) -> Output:
+        """Invoke a sequence, retrying only the step that failed."""
+        sequence = cast("RunnableSequence[Any, Any]", self.bound)
+        sequence_config = patch_config(config, callbacks=run_manager.get_child())
+        callback_manager = get_callback_manager_for_config(sequence_config)
+        sequence_run_manager = callback_manager.on_chain_start(
+            None,
+            input_,
+            name=sequence_config.get("run_name") or sequence.get_name(),
+            run_id=sequence_config.pop("run_id", None),
+        )
+        value = input_
+        try:
+            for index, step in enumerate(sequence.steps):
+                step_config = patch_config(
+                    sequence_config,
+                    callbacks=sequence_run_manager.get_child(f"seq:step:{index + 1}"),
+                )
+                step_kwargs = kwargs if index == 0 else {}
+                for attempt in self._sync_retrying(reraise=True):
+                    with attempt:
+                        attempt_config = step_config
+                        if attempt.retry_state.attempt_number > 1:
+                            attempt_config = patch_config(
+                                step_config,
+                                callbacks=sequence_run_manager.get_child(
+                                    f"retry:attempt:{attempt.retry_state.attempt_number}"
+                                ),
+                            )
+                        with set_config_context(attempt_config) as context:
+                            result = context.run(
+                                step.invoke, value, attempt_config, **step_kwargs
+                            )
+                    if (
+                        attempt.retry_state.outcome
+                        and not attempt.retry_state.outcome.failed
+                    ):
+                        attempt.retry_state.set_result(result)
+                value = result
+        except BaseException as error:
+            sequence_run_manager.on_chain_error(error)
+            raise
+        sequence_run_manager.on_chain_end(value)
+        return cast("Output", value)
+
     def _invoke(
         self,
         input_: Input,
@@ -205,7 +267,63 @@ class RunnableRetry(RunnableBindingBase[Input, Output]):  # type: ignore[no-rede
     def invoke(
         self, input: Input, config: RunnableConfig | None = None, **kwargs: Any
     ) -> Output:
+        if isinstance(self.bound, RunnableSequence):
+            return self._call_with_config(
+                self._invoke_sequence, input, config, **kwargs
+            )
         return self._call_with_config(self._invoke, input, config, **kwargs)
+
+    async def _ainvoke_sequence(
+        self,
+        input_: Input,
+        run_manager: "AsyncCallbackManagerForChainRun",
+        config: RunnableConfig,
+        **kwargs: Any,
+    ) -> Output:
+        """Async version of `_invoke_sequence`."""
+        sequence = cast("RunnableSequence[Any, Any]", self.bound)
+        sequence_config = patch_config(config, callbacks=run_manager.get_child())
+        callback_manager = get_async_callback_manager_for_config(sequence_config)
+        sequence_run_manager = await callback_manager.on_chain_start(
+            None,
+            input_,
+            name=sequence_config.get("run_name") or sequence.get_name(),
+            run_id=sequence_config.pop("run_id", None),
+        )
+        value = input_
+        try:
+            for index, step in enumerate(sequence.steps):
+                step_config = patch_config(
+                    sequence_config,
+                    callbacks=sequence_run_manager.get_child(f"seq:step:{index + 1}"),
+                )
+                step_kwargs = kwargs if index == 0 else {}
+                async for attempt in self._async_retrying(reraise=True):
+                    with attempt:
+                        attempt_config = step_config
+                        if attempt.retry_state.attempt_number > 1:
+                            attempt_config = patch_config(
+                                step_config,
+                                callbacks=sequence_run_manager.get_child(
+                                    f"retry:attempt:{attempt.retry_state.attempt_number}"
+                                ),
+                            )
+                        with set_config_context(attempt_config) as context:
+                            coro = context.run(
+                                step.ainvoke, value, attempt_config, **step_kwargs
+                            )
+                            result = await asyncio.create_task(coro, context=context)
+                    if (
+                        attempt.retry_state.outcome
+                        and not attempt.retry_state.outcome.failed
+                    ):
+                        attempt.retry_state.set_result(result)
+                value = result
+        except BaseException as error:
+            await sequence_run_manager.on_chain_error(error)
+            raise
+        await sequence_run_manager.on_chain_end(value)
+        return cast("Output", value)
 
     async def _ainvoke(
         self,
@@ -229,6 +347,10 @@ class RunnableRetry(RunnableBindingBase[Input, Output]):  # type: ignore[no-rede
     async def ainvoke(
         self, input: Input, config: RunnableConfig | None = None, **kwargs: Any
     ) -> Output:
+        if isinstance(self.bound, RunnableSequence):
+            return await self._acall_with_config(
+                self._ainvoke_sequence, input, config, **kwargs
+            )
         return await self._acall_with_config(self._ainvoke, input, config, **kwargs)
 
     def _batch(
@@ -303,6 +425,14 @@ class RunnableRetry(RunnableBindingBase[Input, Output]):  # type: ignore[no-rede
         return_exceptions: bool = False,
         **kwargs: Any,
     ) -> list[Output]:
+        if isinstance(self.bound, RunnableSequence):
+            return Runnable.batch(
+                self,
+                inputs,
+                config,
+                return_exceptions=return_exceptions,
+                **kwargs,
+            )
         return self._batch_with_config(
             self._batch, inputs, config, return_exceptions=return_exceptions, **kwargs
         )
@@ -378,6 +508,14 @@ class RunnableRetry(RunnableBindingBase[Input, Output]):  # type: ignore[no-rede
         return_exceptions: bool = False,
         **kwargs: Any,
     ) -> list[Output]:
+        if isinstance(self.bound, RunnableSequence):
+            return await Runnable.abatch(
+                self,
+                inputs,
+                config,
+                return_exceptions=return_exceptions,
+                **kwargs,
+            )
         return await self._abatch_with_config(
             self._abatch, inputs, config, return_exceptions=return_exceptions, **kwargs
         )

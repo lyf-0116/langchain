@@ -1,5 +1,6 @@
 """Runnable that selects which branch to run based on a condition."""
 
+import logging
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -38,6 +39,8 @@ from langchain_core.runnables.utils import (
 from langchain_core.utils.pydantic import TypeBaseModel
 
 _MIN_BRANCHES = 2
+
+logger = logging.getLogger(__name__)
 
 
 class RunnableBranch(RunnableSerializable[Input, Output]):
@@ -181,6 +184,38 @@ class RunnableBranch(RunnableSerializable[Input, Output]):
             for spec in step.config_specs
         )
 
+    @classmethod
+    def _evaluate_condition(
+        cls,
+        condition: Runnable[Input, bool],
+        input: Input,
+        config: RunnableConfig,
+    ) -> bool:
+        """Evaluate a branch condition, treating malformed inputs as no-match."""
+        try:
+            return bool(condition.invoke(input, config=config))
+        except Exception as error:
+            logger.debug(
+                "Branch condition could not evaluate input; using default: %r", error
+            )
+            return False
+
+    @classmethod
+    async def _aevaluate_condition(
+        cls,
+        condition: Runnable[Input, bool],
+        input: Input,
+        config: RunnableConfig,
+    ) -> bool:
+        """Async version of `_evaluate_condition`."""
+        try:
+            return bool(await condition.ainvoke(input, config=config))
+        except Exception as error:
+            logger.debug(
+                "Branch condition could not evaluate input; using default: %r", error
+            )
+            return False
+
     @override
     def invoke(
         self, input: Input, config: RunnableConfig | None = None, **kwargs: Any
@@ -208,9 +243,10 @@ class RunnableBranch(RunnableSerializable[Input, Output]):
             for idx, branch in enumerate(self.branches):
                 condition, runnable = branch
 
-                expression_value = condition.invoke(
+                expression_value = self._evaluate_condition(
+                    condition,
                     input,
-                    config=patch_config(
+                    patch_config(
                         config,
                         callbacks=run_manager.get_child(tag=f"condition:{idx + 1}"),
                     ),
@@ -256,9 +292,10 @@ class RunnableBranch(RunnableSerializable[Input, Output]):
             for idx, branch in enumerate(self.branches):
                 condition, runnable = branch
 
-                expression_value = await condition.ainvoke(
+                expression_value = await self._aevaluate_condition(
+                    condition,
                     input,
-                    config=patch_config(
+                    patch_config(
                         config,
                         callbacks=run_manager.get_child(tag=f"condition:{idx + 1}"),
                     ),
@@ -320,9 +357,10 @@ class RunnableBranch(RunnableSerializable[Input, Output]):
             for idx, branch in enumerate(self.branches):
                 condition, runnable = branch
 
-                expression_value = condition.invoke(
+                expression_value = self._evaluate_condition(
+                    condition,
                     input,
-                    config=patch_config(
+                    patch_config(
                         config,
                         callbacks=run_manager.get_child(tag=f"condition:{idx + 1}"),
                     ),
@@ -404,9 +442,10 @@ class RunnableBranch(RunnableSerializable[Input, Output]):
             for idx, branch in enumerate(self.branches):
                 condition, runnable = branch
 
-                expression_value = await condition.ainvoke(
+                expression_value = await self._aevaluate_condition(
+                    condition,
                     input,
-                    config=patch_config(
+                    patch_config(
                         config,
                         callbacks=run_manager.get_child(tag=f"condition:{idx + 1}"),
                     ),
